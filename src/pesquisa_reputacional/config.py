@@ -54,7 +54,7 @@ class Config(BaseSettings):
     # Use EMAIL_ENABLED=false quando quiser gerar relatórios sem SMTP.
     email_enabled: bool = True
     email_sender: str = Field(validation_alias="EMAIL_SENDER")
-    email_cc: str = Field(validation_alias="EMAIL_CC")
+    email_cc: str = Field(default="", validation_alias="EMAIL_CC")
     smtp_host: str = Field(validation_alias="SMTP_HOST")
     smtp_port: int = Field(validation_alias="SMTP_PORT", ge=1, le=65535)
 

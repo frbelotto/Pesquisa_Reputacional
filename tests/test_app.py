@@ -80,6 +80,17 @@ def test_read_responsibles_reads_product_mapping(tmp_path: Path) -> None:
     }
 
 
+def test_read_responsibles_skips_blank_cells(tmp_path: Path) -> None:
+    input_path = tmp_path / "responsaveis.xlsx"
+    pl.DataFrame({
+        "PRODUTO": ["   ", "E2E", "AFILIADOS"],
+        "RESPONSAVEL": ["Ana", "   ", "Bruno"],
+        "EMAIL": ["ana@example.com", "e2e@example.com", "  "],
+    }).write_excel(input_path)
+
+    assert read_responsibles(input_path) == {}
+
+
 def test_collect_runs_queries_sequentially_and_adds_metadata() -> None:
     queries = [("A", "fraude", '"A" "fraude"'), ("B", "fraude", '"B" "fraude"')]
     client = FakeBing()
@@ -146,7 +157,61 @@ def test_send_report_uses_responsible_and_fixed_copy(tmp_path: Path) -> None:
     message = smtp.send_message.call_args.args[0]
     assert message["To"] == "ana@example.com"
     assert message["Cc"] == "belotto@bb.com.br"
+    assert smtp.send_message.call_args.kwargs["to_addrs"] == [
+        "ana@example.com",
+        "belotto@bb.com.br",
+    ]
     assert [part.get_filename() for part in message.iter_attachments()] == ["relatorio.xlsx"]
+
+
+def test_send_report_omits_cc_when_empty(tmp_path: Path) -> None:
+    report = tmp_path / "relatorio.xlsx"
+    report.write_bytes(b"excel content")
+    config = _make_config(email_cc="")
+
+    with patch("pesquisa_reputacional.email.smtplib.SMTP") as smtp_class:
+        send_report(report, "AFILIADOS", "Ana Silva", "ana@example.com", config)
+
+    smtp = smtp_class.return_value.__enter__.return_value
+    message = smtp.send_message.call_args.args[0]
+    assert message["To"] == "ana@example.com"
+    assert message["Cc"] is None
+    assert smtp.send_message.call_args.kwargs["to_addrs"] == ["ana@example.com"]
+
+
+def test_send_report_splits_multiple_recipients_and_deduplicates(tmp_path: Path) -> None:
+    report = tmp_path / "relatorio.xlsx"
+    report.write_bytes(b"excel content")
+    config = _make_config(email_cc="cc1@example.com, ANA@example.com; cc2@example.com")
+
+    with patch("pesquisa_reputacional.email.smtplib.SMTP") as smtp_class:
+        send_report(
+            report,
+            "AFILIADOS",
+            "Ana Silva",
+            "ana@example.com; bruno@example.com, ",
+            config,
+        )
+
+    smtp = smtp_class.return_value.__enter__.return_value
+    message = smtp.send_message.call_args.args[0]
+    assert message["To"] == "ana@example.com, bruno@example.com"
+    assert message["Cc"] == "cc1@example.com, ANA@example.com, cc2@example.com"
+    assert smtp.send_message.call_args.kwargs["to_addrs"] == [
+        "ana@example.com",
+        "bruno@example.com",
+        "cc1@example.com",
+        "cc2@example.com",
+    ]
+
+
+def test_send_report_rejects_empty_recipient(tmp_path: Path) -> None:
+    report = tmp_path / "relatorio.xlsx"
+    report.write_bytes(b"excel content")
+    config = _make_config()
+
+    with pytest.raises(ValueError, match="No valid recipient email"):
+        send_report(report, "AFILIADOS", "Ana Silva", " , ; ", config)
 
 
 @pytest.mark.parametrize(

@@ -89,7 +89,11 @@ def read_responsibles(path: Path) -> dict[str, tuple[str, str]]:
         if product is None or name is None or email is None:
             continue
         normalized_product = " ".join(str(product).split()).upper()
-        result[normalized_product] = (" ".join(str(name).split()), str(email).strip())
+        normalized_name = " ".join(str(name).split())
+        normalized_email = str(email).strip()
+        if not normalized_product or not normalized_name or not normalized_email:
+            continue
+        result[normalized_product] = (normalized_name, normalized_email)
     return result
 
 
