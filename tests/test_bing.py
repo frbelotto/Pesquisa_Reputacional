@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx2 as httpx
 import pytest
@@ -23,6 +24,7 @@ class MockHttpClient:
     """Gerenciador de contexto que simula requisições HTTP diretas."""
 
     instances: list["MockHttpClient"] = []
+    requested_urls: list[str] = []
     response: httpx.Response | None = None
     error: Exception | None = None
 
@@ -37,6 +39,7 @@ class MockHttpClient:
         return None
 
     def get(self, url: str, **_kwargs: Any) -> httpx.Response:
+        type(self).requested_urls.append(url)
         if self.error is not None:
             request = httpx.Request("GET", url)
             raise httpx.ConnectError(str(self.error), request=request)
@@ -49,15 +52,16 @@ class MockHttpClient:
 def reset_http_mock() -> None:
     """Reinicia o estado do mock HTTP do Bing entre os testes."""
     MockHttpClient.instances = []
+    MockHttpClient.requested_urls = []
     MockHttpClient.response = None
     MockHttpClient.error = None
 
 
-def make_bing_client(retries: int = 0) -> BingNewsClient:
+def make_bing_client(retries: int = 0, days: int = 60, limit: int = 1) -> BingNewsClient:
     """Cria um cliente Bing com configurações rápidas para os testes."""
     return BingNewsClient(
-        limit=1,
-        days=60,
+        limit=limit,
+        days=days,
         delay=0,
         timeout=1,
         retries=retries,
@@ -203,3 +207,103 @@ class TestBingEngine:
     def test_parse_date(self, value: str | None, expected: str | None) -> None:
         """O texto de data do Bing é normalizado para o relatório."""
         assert parse_date(value, datetime(2026, 9, 10)) == expected
+
+    @pytest.mark.parametrize(
+        ("days", "expected_qft"),
+        [
+            (1, 'interval="7"'),
+            (7, 'interval="8"'),
+            (30, 'interval="9"'),
+            (60, None),
+        ],
+    )
+    def test_search_maps_days_to_bing_interval_codes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        days: int,
+        expected_qft: str | None,
+    ) -> None:
+        """Mapeia days para os códigos de intervalo válidos do Bing News."""
+        MockHttpClient.response = httpx.Response(200, text=BING_HTML)
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        make_bing_client(days=days).search('"Marca" "fraude"')
+
+        query_params = parse_qs(urlparse(MockHttpClient.requested_urls[0]).query)
+        qft = query_params.get("qft", [None])[0]
+        assert qft == expected_qft
+
+    def test_search_filters_articles_older_than_days_before_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Descarta artigos mais antigos que days antes de aplicar o limite."""
+        html = """
+        <div class="news-card">
+          <a class="title" href="https://example.com/old">Notícia antiga</a>
+          <span class="time">14a</span>
+        </div>
+        <div class="news-card">
+          <a class="title" href="https://example.com/recent">Notícia recente</a>
+          <span class="time">5d</span>
+        </div>
+        """
+        MockHttpClient.response = httpx.Response(200, text=html)
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        result = make_bing_client(days=30, limit=1).search('"Marca" "fraude"')
+
+        assert len(result) == 1
+        assert result[0].status == "success"
+        assert result[0].link == "https://example.com/recent"
+
+    def test_search_returns_no_results_when_all_articles_are_too_old(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Retorna no_results quando todos os artigos excedem a janela de days."""
+        html = """
+        <div class="news-card">
+          <a class="title" href="https://example.com/old">Notícia antiga</a>
+          <span class="time">60d</span>
+        </div>
+        """
+        MockHttpClient.response = httpx.Response(200, text=html)
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        result = make_bing_client(days=30, limit=10).search('"Marca" "fraude"')
+
+        assert len(result) == 1
+        assert result[0].status == "no_results"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("2 meses", "2026-07-12"),
+            ("3 meses", "2026-06-12"),
+            ("2 semana(s)", "2026-08-27"),
+            ("1 hora(s)", "2026-09-10"),
+            ("15/08/2026", "2026-08-15"),
+            ("2026-08-15", "2026-08-15"),
+            ("15 de ago. de 2026", "2026-08-15"),
+            ("9 de setembro de 2026", "2026-09-09"),
+        ],
+    )
+    def test_parse_date_accepts_plural_months_and_pt_br_absolute_dates(
+        self, value: str, expected: str
+    ) -> None:
+        """Suporta meses no plural, abreviações com (s) e datas absolutas em PT-BR."""
+        reference = datetime(2026, 9, 10, 12, 0)
+        assert parse_date(value, reference) == expected
+
+    def test_parser_extracts_date_from_second_span_in_source(self) -> None:
+        """Ignora o span com o nome do veículo e extrai a data do span seguinte."""
+        html = """
+        <div class="news-card">
+          <a class="title" href="https://example.com/article">Notícia</a>
+          <div class="source"><span>InfoMoney</span><span>3 dias</span></div>
+        </div>
+        """
+
+        result = parse_articles(html, 10, datetime(2026, 9, 10))
+
+        assert result[0].publication_text == "3 dias"
+        assert result[0].publication_date == "2026-09-07"

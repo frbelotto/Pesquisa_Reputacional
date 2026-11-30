@@ -6,7 +6,7 @@ import random
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlencode, urlparse
 
@@ -19,14 +19,47 @@ SOURCE_NAME = "bing"
 RELATIVE_DATE_PATTERN = re.compile(
     r"(?P<number>\d+)\s*(?P<unit>"
     r"a(?:no)?(?:s|\(s\))?\.??|"
-    r"m(?:ê|e)s(?:\(es\))?\.??|"
-    r"semana[s]?|"
-    r"d(?:ia)?(?:s|\(s\))?|"
-    r"h(?:ora[s]?)?|"
-    r"min(?:uto[s]?)?"
+    r"m(?:ê|e)s(?:es|\(es\))?\.??|"
+    r"semana(?:s|\(s\))?\.??|"
+    r"d(?:ia)?(?:s|\(s\))?\.??|"
+    r"h(?:ora(?:s|\(s\))?|\(s\))?\.??|"
+    r"min(?:uto)?(?:s|\(s\))?\.??"
     r")(?!\w)",
     re.IGNORECASE,
 )
+ISO_DATE_PATTERN = re.compile(r"\b(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})\b")
+BR_DATE_PATTERN = re.compile(r"\b(?P<day>\d{1,2})/(?P<month>\d{1,2})/(?P<year>\d{4})\b")
+PT_WRITTEN_DATE_PATTERN = re.compile(
+    r"\b(?P<day>\d{1,2})\s+(?:de\s+)?(?P<month>[a-zç]+)\.?\s+(?:de\s+)?(?P<year>\d{4})\b",
+    re.IGNORECASE,
+)
+PT_MONTHS = {
+    "jan": 1,
+    "janeiro": 1,
+    "fev": 2,
+    "fevereiro": 2,
+    "mar": 3,
+    "marco": 3,
+    "março": 3,
+    "abr": 4,
+    "abril": 4,
+    "mai": 5,
+    "maio": 5,
+    "jun": 6,
+    "junho": 6,
+    "jul": 7,
+    "julho": 7,
+    "ago": 8,
+    "agosto": 8,
+    "set": 9,
+    "setembro": 9,
+    "out": 10,
+    "outubro": 10,
+    "nov": 11,
+    "novembro": 11,
+    "dez": 12,
+    "dezembro": 12,
+}
 
 
 def text(card: Tag, selectors: tuple[str, ...]) -> str | None:
@@ -35,6 +68,43 @@ def text(card: Tag, selectors: tuple[str, ...]) -> str | None:
         node = card.select_one(selector)
         if node and (value := node.get_text(" ", strip=True)):
             return value
+    return None
+
+
+def _parse_absolute_date(value: str) -> str | None:
+    """Interpreta datas absolutas em ISO, DD/MM/YYYY e português por extenso."""
+    if match := ISO_DATE_PATTERN.search(value):
+        try:
+            return date(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+            ).isoformat()
+        except ValueError:
+            return None
+
+    if match := BR_DATE_PATTERN.search(value):
+        try:
+            return date(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+            ).isoformat()
+        except ValueError:
+            return None
+
+    if match := PT_WRITTEN_DATE_PATTERN.search(value):
+        month = PT_MONTHS.get(match.group("month").casefold())
+        if month is not None:
+            try:
+                return date(
+                    int(match.group("year")),
+                    month,
+                    int(match.group("day")),
+                ).isoformat()
+            except ValueError:
+                return None
+
     return None
 
 
@@ -47,6 +117,8 @@ def parse_date(value: str | None, reference: datetime) -> str | None:
         return reference.date().isoformat()
     if "ontem" in lowered:
         return (reference - timedelta(days=1)).date().isoformat()
+    if absolute := _parse_absolute_date(value):
+        return absolute
     match = RELATIVE_DATE_PATTERN.search(lowered)
     if match:
         number = int(match.group("number"))
@@ -68,6 +140,17 @@ def parse_date(value: str | None, reference: datetime) -> str | None:
         return parsedate_to_datetime(value).date().isoformat()
     except (TypeError, ValueError, IndexError):
         return None
+
+
+def _bing_interval_code(days: int) -> str | None:
+    """Mapeia a janela em dias para os códigos de intervalo aceitos pelo Bing News."""
+    if days <= 1:
+        return "7"
+    if days <= 7:
+        return "8"
+    if days <= 30:
+        return "9"
+    return None
 
 
 class BingNewsClient:
@@ -94,13 +177,15 @@ class BingNewsClient:
 
     def search(self, query: str) -> list[NewsRecord]:
         """Pesquisa no Bing News e retorna artigos ou um resultado auditável."""
-        url = "https://www.bing.com/news/search?" + urlencode({
+        params = {
             "q": query,
             "setlang": "pt-BR",
             "cc": "BR",
-            "qft": f'interval="{self.days}"',
             "form": "QBNH",
-        })
+        }
+        if interval := _bing_interval_code(self.days):
+            params["qft"] = f'interval="{interval}"'
+        url = "https://www.bing.com/news/search?" + urlencode(params)
         response, error = self._request(url)
         collected = datetime.now().astimezone()
         if response is None:
@@ -108,7 +193,9 @@ class BingNewsClient:
         if response.status_code != 200:
             status = "blocked" if response.status_code in {401, 403, 429} else "error"
             return [self._outcome(status, response.status_code, f"HTTP {response.status_code}")]
-        articles = parse_articles(response.text, self.limit, collected)
+        articles = parse_articles(
+            response.text, self.limit, collected, max_age_days=self.days
+        )
         if not articles:
             return [self._outcome("no_results", response.status_code)]
         return [
@@ -181,10 +268,33 @@ def _top_level_cards(cards: list[Tag]) -> list[Tag]:
     ]
 
 
-def parse_articles(html: str, limit: int, reference: datetime) -> list[NewsRecord]:
+def _extract_publication_text(card: Tag, reference: datetime) -> str | None:
+    """Extrai o texto de data do card, validando spans internos da fonte."""
+    dedicated = text(card, ("time", "span[class*='time']", "div[class*='time']", "span.algoSlug"))
+    if dedicated:
+        return dedicated
+    for selector in ("div.source span", "div[class*='provider'] span"):
+        for node in card.select(selector):
+            candidate = node.get_text(" ", strip=True)
+            if candidate and parse_date(candidate, reference) is not None:
+                return candidate
+    return None
+
+
+def parse_articles(
+    html: str,
+    limit: int,
+    reference: datetime,
+    max_age_days: int | None = None,
+) -> list[NewsRecord]:
     """Interpreta layouts comuns de cards do Bing News e remove URLs duplicadas."""
     soup = BeautifulSoup(html, "html.parser")
     cards = _top_level_cards(soup.select("div.news-card, div.t_s, article, a.title"))
+    cutoff_date = (
+        (reference - timedelta(days=max_age_days)).date()
+        if max_age_days is not None
+        else None
+    )
     results: list[NewsRecord] = []
     seen: set[str] = set()
     for card in cards:
@@ -203,25 +313,22 @@ def parse_articles(html: str, limit: int, reference: datetime) -> list[NewsRecor
             "span.source",
             "div[class*='provider']",
         ))
-        published_text = text(card, (
-            "time",
-            "span[class*='time']",
-            "div[class*='time']",
-            "span.algoSlug",
-            "div.source span",
-            "div[class*='provider'] span",
-        ))
+        published_text = _extract_publication_text(card, reference)
         if not published_text and origin:
             date_match = RELATIVE_DATE_PATTERN.search(origin)
             if date_match:
                 published_text = date_match.group(0)
                 origin = origin[:date_match.start()].strip(" -|\u00a0") or None
+        publication_date = parse_date(published_text, reference)
+        if cutoff_date is not None and publication_date is not None:
+            if date.fromisoformat(publication_date) < cutoff_date:
+                continue
         results.append(NewsRecord.model_validate({
             "title": title,
             "summary": text(card, ("div.snippet", "p.snippet", "div[class*='snippet']")),
             "origin": origin,
             "publication_text": published_text,
-            "publication_date": parse_date(published_text, reference),
+            "publication_date": publication_date,
             "link": url,
         }))
         if len(results) >= limit:
