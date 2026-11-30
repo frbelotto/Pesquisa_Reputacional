@@ -9,7 +9,7 @@ from pathlib import Path
 import polars as pl
 from tqdm.auto import tqdm
 
-from .config import CONFIG, Config
+from .config import Config, ConfigError, load_config
 from .email import send_report
 from .engines.bing import BingNewsClient
 from .model import NewsRecord
@@ -89,7 +89,11 @@ def read_responsibles(path: Path) -> dict[str, tuple[str, str]]:
         if product is None or name is None or email is None:
             continue
         normalized_product = " ".join(str(product).split()).upper()
-        result[normalized_product] = (" ".join(str(name).split()), str(email).strip())
+        normalized_name = " ".join(str(name).split())
+        normalized_email = str(email).strip()
+        if not normalized_product or not normalized_name or not normalized_email:
+            continue
+        result[normalized_product] = (normalized_name, normalized_email)
     return result
 
 
@@ -146,13 +150,17 @@ def _create_client(config: Config) -> BingNewsClient:
         delay=config.delay_seconds,
         timeout=config.timeout_seconds,
         retries=config.retries,
-        proxy=config.proxy,
     )
 
 
-def main(config: Config = CONFIG) -> None:
+def main(config: Config | None = None) -> None:
     """Executa o fluxo completo de pesquisa no Bing e envio de e-mail."""
     _setup_logging()
+    if config is None:
+        try:
+            config = load_config()
+        except ConfigError as exc:
+            raise SystemExit(f"Erro de configuração:\n{exc}") from None
     brand_products = read_brand_products(config.input_path)
     responsibles = read_responsibles(config.responsible_path)
     active_products = {

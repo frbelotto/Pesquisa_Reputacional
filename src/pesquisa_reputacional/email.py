@@ -9,6 +9,36 @@ from pathlib import Path
 from .config import Config
 
 
+def _parse_addresses(raw: str | None) -> list[str]:
+    """Separa endereços por vírgula ou ponto e vírgula, removendo vazios e duplicatas."""
+    if not raw:
+        return []
+    addresses: list[str] = []
+    seen: set[str] = set()
+    for part in raw.replace(";", ",").split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            addresses.append(cleaned)
+    return addresses
+
+
+def _merge_recipients(*groups: list[str]) -> list[str]:
+    """Combina listas de destinatários sem duplicatas (case-insensitive)."""
+    recipients: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for address in group:
+            key = address.casefold()
+            if key not in seen:
+                seen.add(key)
+                recipients.append(address)
+    return recipients
+
+
 def send_report(
     report_path: Path,
     product: str,
@@ -17,11 +47,17 @@ def send_report(
     config: Config,
 ) -> None:
     """Envia o relatório de um produto ao respectivo responsável."""
+    to_addresses = _parse_addresses(responsible_email)
+    if not to_addresses:
+        raise ValueError(f"No valid recipient email configured for product: {product}")
+    cc_addresses = _parse_addresses(config.email_cc)
+
     message = EmailMessage()
     message["Subject"] = f"Apuração mensal de marcas - {product}"
     message["From"] = config.email_sender
-    message["To"] = responsible_email
-    message["Cc"] = config.email_cc
+    message["To"] = ", ".join(to_addresses)
+    if cc_addresses:
+        message["Cc"] = ", ".join(cc_addresses)
     message.set_content(
         f"""Prezados,
 
@@ -43,6 +79,6 @@ Fábio Belotto
         filename=report_path.name,
     )
 
-    recipients = [responsible_email, config.email_cc]
+    recipients = _merge_recipients(to_addresses, cc_addresses)
     with smtplib.SMTP(host=config.smtp_host, port=config.smtp_port) as smtp:
         smtp.send_message(message, from_addr=config.email_sender, to_addrs=recipients)

@@ -18,3 +18,4 @@ wheels/
 .uv-cache/
 pytest-report.xml
 uv.lock
+.vscode/settings.json
