@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
 
 from .config import Config
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _parse_addresses(raw: str | None) -> list[str]:
@@ -80,5 +83,22 @@ Fábio Belotto
     )
 
     recipients = _merge_recipients(to_addresses, cc_addresses)
-    with smtplib.SMTP(host=config.smtp_host, port=config.smtp_port) as smtp:
-        smtp.send_message(message, from_addr=config.email_sender, to_addrs=recipients)
+    try:
+        with smtplib.SMTP(host=config.smtp_host, port=config.smtp_port) as smtp:
+            smtp.send_message(message, from_addr=config.email_sender, to_addrs=recipients)
+    except (smtplib.SMTPException, OSError) as exc:
+        LOGGER.error(
+            "Falha ao enviar e-mail do produto %s via %s:%d: %s",
+            product,
+            config.smtp_host,
+            config.smtp_port,
+            exc,
+        )
+        raise
+
+    LOGGER.info(
+        "E-mail do produto %s enviado para %s (cópia: %s)",
+        product,
+        ", ".join(to_addresses),
+        ", ".join(cc_addresses) if cc_addresses else "nenhuma",
+    )

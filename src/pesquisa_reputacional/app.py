@@ -161,6 +161,11 @@ def main(config: Config | None = None) -> None:
             config = load_config()
         except ConfigError as exc:
             raise SystemExit(f"Erro de configuração:\n{exc}") from None
+    if not config.email_enabled:
+        LOGGER.warning(
+            "Envio de e-mail desativado (EMAIL_ENABLED=false). "
+            "Os relatórios serão apenas salvos localmente."
+        )
     brand_products = read_brand_products(config.input_path)
     responsibles = read_responsibles(config.responsible_path)
     active_products = {
@@ -172,23 +177,36 @@ def main(config: Config | None = None) -> None:
             "No responsible configured for product(s): " + ", ".join(missing_products)
         )
 
-    records = collect(make_queries(sorted(brand_products)), _create_client(config))
+    queries = make_queries(sorted(brand_products))
+    records = collect(queries, _create_client(config))
     records_with_products = [
         record.model_copy(update={"product": product})
         for record in records
         for product in brand_products.get(record.brand or "", [])
     ]
+    reports_saved = 0
+    emails_sent = 0
     for product in sorted(active_products):
         product_records = [
             record for record in records_with_products if record.product == product
         ]
         product_report = save_product_results(product_records, config.output_dir, product)
+        reports_saved += 1
+        LOGGER.info("Relatório do produto %s salvo em: %s", product, product_report)
         if config.email_enabled:
             responsible_name, responsible_email = responsibles[product]
             send_report(product_report, product, responsible_name, responsible_email, config)
+            emails_sent += 1
+        else:
+            LOGGER.warning(
+                "Envio de e-mail ignorado para o produto %s (EMAIL_ENABLED=false).",
+                product,
+            )
 
     LOGGER.info(
-        "Finished: %d queries, %d records",
-        len(make_queries(sorted(brand_products))),
+        "Execução concluída: %d consulta(s), %d registro(s), %d relatório(s) salvo(s), %d e-mail(s) enviado(s).",
+        len(queries),
         len(records),
+        reports_saved,
+        emails_sent,
     )
