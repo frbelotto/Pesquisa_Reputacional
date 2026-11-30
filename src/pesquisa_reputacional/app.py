@@ -9,7 +9,7 @@ from pathlib import Path
 import polars as pl
 from tqdm.auto import tqdm
 
-from .config import CONFIG, Config
+from .config import Config, ConfigError, load_config
 from .email import send_report
 from .engines.bing import BingNewsClient
 from .model import NewsRecord
@@ -149,9 +149,14 @@ def _create_client(config: Config) -> BingNewsClient:
     )
 
 
-def main(config: Config = CONFIG) -> None:
+def main(config: Config | None = None) -> None:
     """Executa o fluxo completo de pesquisa no Bing e envio de e-mail."""
     _setup_logging()
+    if config is None:
+        try:
+            config = load_config()
+        except ConfigError as exc:
+            raise SystemExit(f"Erro de configuração:\n{exc}") from None
     brand_products = read_brand_products(config.input_path)
     responsibles = read_responsibles(config.responsible_path)
     active_products = {
