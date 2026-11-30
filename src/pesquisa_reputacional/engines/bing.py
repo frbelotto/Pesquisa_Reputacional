@@ -171,10 +171,20 @@ class BingNewsClient:
         })
 
 
+def _top_level_cards(cards: list[Tag]) -> list[Tag]:
+    """Remove elementos aninhados que já estão contidos em outro card selecionado."""
+    card_ids = {id(card) for card in cards}
+    return [
+        card
+        for card in cards
+        if not any(id(parent) in card_ids for parent in card.parents)
+    ]
+
+
 def parse_articles(html: str, limit: int, reference: datetime) -> list[NewsRecord]:
     """Interpreta layouts comuns de cards do Bing News e remove URLs duplicadas."""
     soup = BeautifulSoup(html, "html.parser")
-    cards = soup.select("div.news-card, div.t_s, article, a.title")
+    cards = _top_level_cards(soup.select("div.news-card, div.t_s, article, a.title"))
     results: list[NewsRecord] = []
     seen: set[str] = set()
     for card in cards:
@@ -220,15 +230,29 @@ def parse_articles(html: str, limit: int, reference: datetime) -> list[NewsRecor
 
 
 def _article_anchor(card: Tag) -> Tag | None:
-    """Encontra o link externo da notícia em vez do link interno de busca do Bing."""
+    """Encontra o link externo da notícia priorizando o título do card."""
+    title_anchors = (
+        [card]
+        if card.name == "a"
+        else card.select("a.title[href], a[class*='title'][href]")
+    )
+    external_title = [
+        anchor
+        for anchor in title_anchors
+        if not _is_bing_search_url(str(anchor["href"]))
+    ]
+    if external_title:
+        return external_title[0]
+
     anchors = [card] if card.name == "a" else card.select("a[href]")
-    external = [anchor for anchor in anchors if not _is_bing_search_url(str(anchor["href"]))]
+    external = [
+        anchor for anchor in anchors if not _is_bing_search_url(str(anchor["href"]))
+    ]
     if external:
         return external[0]
 
-    title_anchor = card.select_one("a.title")
-    if title_anchor and title_anchor.get("href"):
-        return title_anchor
+    if title_anchors:
+        return title_anchors[0]
     return None
 
 

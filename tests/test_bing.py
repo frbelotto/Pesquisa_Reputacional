@@ -117,6 +117,42 @@ class TestBingEngine:
 
         assert result[0].link == "https://example.com/article"
 
+    def test_parser_prioritizes_title_link_and_avoids_nested_card_duplication(self) -> None:
+        """Prioriza o link de a.title e não duplica o card por causa do a.title interno."""
+        html = """
+        <div class="news-card">
+            <a href="https://publisher.example.com">Veículo</a>
+            <a class="title" href="https://example.com/article-title">Notícia principal</a>
+            <div class="snippet">Resumo completo</div>
+            <div class="source">InfoMoney</div>
+            <span class="time">2d</span>
+        </div>
+        """
+
+        result = parse_articles(html, 10, datetime(2026, 9, 10))
+
+        assert len(result) == 1
+        assert result[0].title == "Notícia principal"
+        assert result[0].link == "https://example.com/article-title"
+        assert result[0].summary == "Resumo completo"
+        assert result[0].origin == "InfoMoney"
+
+    def test_parser_ignores_nested_news_card_inside_article(self) -> None:
+        """Não processa div.news-card aninhado dentro de article como segundo card."""
+        html = """
+        <article>
+            <div class="news-card">
+                <a class="title" href="https://example.com/article">Notícia única</a>
+                <div class="snippet">Resumo</div>
+            </div>
+        </article>
+        """
+
+        result = parse_articles(html, 10, datetime(2026, 9, 10))
+
+        assert len(result) == 1
+        assert result[0].link == "https://example.com/article"
+
     def test_parser_returns_no_articles_for_empty_html(self) -> None:
         """O parser do Bing não retorna artigos para HTML vazio."""
         result = parse_articles("", 10, datetime(2026, 9, 10))
