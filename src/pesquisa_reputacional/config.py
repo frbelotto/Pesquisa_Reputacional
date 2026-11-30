@@ -45,10 +45,8 @@ class Config(BaseSettings):
     timeout_seconds: float = Field(default=20.0, gt=0)
     retries: int = Field(default=2, ge=0)
 
-    # Valores de rede e e-mail devem ser fornecidos pelo arquivo `.env` local.
+    # Valores de e-mail devem ser fornecidos pelo arquivo `.env` local.
     # Nomes de infraestrutura, endereços e portas não ficam no código-fonte.
-    proxy: str | None = Field(validation_alias="NEWS_PROXY")
-
     # Use EMAIL_ENABLED=false quando quiser gerar relatórios sem SMTP.
     email_enabled: bool = True
     email_sender: str = Field(validation_alias="EMAIL_SENDER")

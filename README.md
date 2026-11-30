@@ -39,17 +39,17 @@ A execução usa `parceiros/marcas.xlsx` como entrada e grava os relatórios em 
 - Com uv: `uv run pesquisa-reputacional`
 - Com Python instalado: `python3.11 main.py`
 
-Não existe seleção de mecanismo: o Bing é a única fonte. A coleta é sequencial, sem cache, mantendo retries, timeout, atraso entre requisições e fallback de proxy. O atraso é sorteado entre 0,5 e 1,5 segundo a cada execução.
+Não existe seleção de mecanismo: o Bing é a única fonte. A coleta é sequencial, sem cache, mantendo retries, timeout e atraso entre requisições. O atraso é sorteado entre 0,5 e 1,5 segundo a cada execução.
 
 ## Configuração
 
-As configurações de proxy e e-mail são obrigatórias e devem ser carregadas de `.env` na raiz do projeto ou na pasta pai. Não há valores padrão desses campos no código. Use `.env.example` como modelo. As variáveis disponíveis são:
+As configurações de e-mail são obrigatórias e devem ser carregadas de `.env` na raiz do projeto ou na pasta pai. Não há valores padrão desses campos no código. Use `.env.example` como modelo. As variáveis disponíveis são:
 
-- `NEWS_PROXY`
 - `EMAIL_SENDER`
 - `EMAIL_CC`
 - `SMTP_HOST`
 - `SMTP_PORT`
+- `EMAIL_ENABLED`
 
 Sem essas variáveis, a aplicação não inicia; isso evita enviar dados para um servidor incorreto por configuração implícita.
 

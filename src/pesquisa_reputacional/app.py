@@ -146,7 +146,6 @@ def _create_client(config: Config) -> BingNewsClient:
         delay=config.delay_seconds,
         timeout=config.timeout_seconds,
         retries=config.retries,
-        proxy=config.proxy,
     )
 
 

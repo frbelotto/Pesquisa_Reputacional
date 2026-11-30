@@ -20,15 +20,14 @@ BING_HTML = """
 
 
 class MockHttpClient:
-    """Gerenciador de contexto que simula requisições diretas e via proxy."""
+    """Gerenciador de contexto que simula requisições HTTP diretas."""
 
     instances: list["MockHttpClient"] = []
     response: httpx.Response | None = None
     error: Exception | None = None
-    fail_for_proxy = False
 
     def __init__(self, **kwargs: Any) -> None:
-        self.uses_proxy = bool(kwargs.get("mounts"))
+        self.kwargs = kwargs
         type(self).instances.append(self)
 
     def __enter__(self) -> "MockHttpClient":
@@ -38,7 +37,7 @@ class MockHttpClient:
         return None
 
     def get(self, url: str, **_kwargs: Any) -> httpx.Response:
-        if self.error is not None and (not self.uses_proxy or self.fail_for_proxy):
+        if self.error is not None:
             request = httpx.Request("GET", url)
             raise httpx.ConnectError(str(self.error), request=request)
         if self.response is None:
@@ -52,10 +51,9 @@ def reset_http_mock() -> None:
     MockHttpClient.instances = []
     MockHttpClient.response = None
     MockHttpClient.error = None
-    MockHttpClient.fail_for_proxy = False
 
 
-def make_bing_client(proxy: str | None = None, retries: int = 0) -> BingNewsClient:
+def make_bing_client(retries: int = 0) -> BingNewsClient:
     """Cria um cliente Bing com configurações rápidas para os testes."""
     return BingNewsClient(
         limit=1,
@@ -63,7 +61,6 @@ def make_bing_client(proxy: str | None = None, retries: int = 0) -> BingNewsClie
         delay=0,
         timeout=1,
         retries=retries,
-        proxy=proxy,
     )
 
 
@@ -80,9 +77,10 @@ class TestBingEngine:
         assert result[0].status == "success"
         assert result[0].title == "Notícia de teste"
         assert result[0].link == "https://example.com/news"
-        assert [instance.uses_proxy for instance in MockHttpClient.instances] == [False]
+        assert len(MockHttpClient.instances) == 1
+        assert MockHttpClient.instances[0].kwargs.get("trust_env") is False
 
-    def test_connection_error_without_proxy_returns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_connection_error_returns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Um erro de conexão do Bing retorna um registro de erro auditável."""
         MockHttpClient.error = ConnectionError("network unavailable")
         monkeypatch.setattr(httpx, "Client", MockHttpClient)
@@ -92,35 +90,7 @@ class TestBingEngine:
         assert result[0].status == "error"
         assert result[0].http_status is None
         assert "network unavailable" in str(result[0].error)
-
-    def test_connection_error_uses_proxy_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Um erro de conexão direta do Bing tenta novamente pelo proxy."""
-        MockHttpClient.error = ConnectionError("direct connection failed")
-        MockHttpClient.response = httpx.Response(200, text=BING_HTML)
-        monkeypatch.setattr(httpx, "Client", MockHttpClient)
-
-        result = make_bing_client(proxy="http://proxy.test:80").search('"Marca" "fraude"')
-
-        assert result[0].status == "success"
-        assert [instance.uses_proxy for instance in MockHttpClient.instances] == [
-            False,
-            True,
-        ]
-
-    def test_proxy_connection_error_returns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Falhas na conexão direta e no proxy são reportadas sem acesso real à rede."""
-        MockHttpClient.error = ConnectionError("proxy connection failed")
-        MockHttpClient.fail_for_proxy = True
-        monkeypatch.setattr(httpx, "Client", MockHttpClient)
-
-        result = make_bing_client(proxy="http://proxy.test:80").search('"Marca" "fraude"')
-
-        assert result[0].status == "error"
-        assert "proxy connection failed" in str(result[0].error)
-        assert [instance.uses_proxy for instance in MockHttpClient.instances] == [
-            False,
-            True,
-        ]
+        assert len(MockHttpClient.instances) == 1
 
     def test_parser_deduplicates_urls(self) -> None:
         """O parser do Bing retorna apenas um registro para links duplicados."""
