@@ -42,6 +42,20 @@ def _merge_recipients(*groups: list[str]) -> list[str]:
     return recipients
 
 
+def _build_body(responsible_name: str, signature: str) -> str:
+    """Monta o corpo do e-mail com assinatura opcional configurada."""
+    cleaned_signature = signature.strip()
+    closing = f"Atenciosamente,\n{cleaned_signature}\n" if cleaned_signature else "Atenciosamente,\n"
+    return (
+        f"Prezados,\n\n"
+        f"Segue a apuração mensal de marcas sob responsabilidade de {responsible_name},\n"
+        f"referente ao período analisado.\n\n"
+        f"Solicitamos que avalie se alguma das notícias identificadas tem relevância para\n"
+        f"seu negócio.\n\n"
+        f"{closing}"
+    )
+
+
 def send_report(
     report_path: Path,
     product: str,
@@ -50,6 +64,12 @@ def send_report(
     config: Config,
 ) -> None:
     """Envia o relatório de um produto ao respectivo responsável."""
+    if not config.email_sender or not config.smtp_host or config.smtp_port is None:
+        raise ValueError(
+            "Configuração SMTP incompleta para envio de e-mail "
+            "(verifique EMAIL_SENDER, SMTP_HOST e SMTP_PORT)."
+        )
+
     to_addresses = _parse_addresses(responsible_email)
     if not to_addresses:
         raise ValueError(f"No valid recipient email configured for product: {product}")
@@ -61,20 +81,7 @@ def send_report(
     message["To"] = ", ".join(to_addresses)
     if cc_addresses:
         message["Cc"] = ", ".join(cc_addresses)
-    message.set_content(
-        f"""Prezados,
-
-Segue a apuração mensal de marcas sob responsabilidade de {responsible_name},
-referente ao período analisado.
-
-Solicitamos que avalie se alguma das notícias identificadas tem relevância para
-seu negócio.
-
-Atenciosamente,
-Fábio Belotto
-
-"""
-    )
+    message.set_content(_build_body(responsible_name, config.email_signature))
     message.add_attachment(
         report_path.read_bytes(),
         maintype="application",

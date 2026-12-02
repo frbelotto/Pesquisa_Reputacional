@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import random
+from datetime import timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ENV_CANDIDATES = (PROJECT_ROOT / ".env", PROJECT_ROOT.parent / ".env")
-ENV_FILE = ENV_CANDIDATES[0] if ENV_CANDIDATES[0].is_file() else ENV_CANDIDATES[1]
+
+
+def _resolve_brazil_tz() -> tzinfo:
+    """Retorna o fuso horário de São Paulo com fallback seguro para UTC-3."""
+    try:
+        return ZoneInfo("America/Sao_Paulo")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=-3))
+
+
+BRAZIL_TZ: tzinfo = _resolve_brazil_tz()
 
 
 class ConfigError(RuntimeError):
@@ -24,7 +35,7 @@ class Config(BaseSettings):
     model_config = SettingsConfigDict(
         frozen=True,
         validate_default=True,
-        env_file=ENV_FILE,
+        env_file=None,
         env_file_encoding="utf-8",
         # Rejeita cedo variáveis de ambiente com erro de digitação ou não documentadas.
         extra="forbid",
@@ -43,20 +54,47 @@ class Config(BaseSettings):
     # fixo de requisições. Ele não é lido de uma configuração secreta.
     delay_seconds: float = Field(
         default_factory=lambda: random.uniform(0.5, 1.5),
-        ge=0.5,
-        le=1.5,
+        ge=0,
     )
     timeout_seconds: float = Field(default=20.0, gt=0)
     retries: int = Field(default=2, ge=0)
 
-    # Valores de e-mail devem ser fornecidos pelo arquivo `.env` local.
-    # Nomes de infraestrutura, endereços e portas não ficam no código-fonte.
-    # Use EMAIL_ENABLED=false quando quiser gerar relatórios sem SMTP.
+    # Valores de e-mail devem ser fornecidos pelo arquivo `.env` local quando
+    # EMAIL_ENABLED=true. Use EMAIL_ENABLED=false para gerar relatórios sem SMTP.
     email_enabled: bool = True
-    email_sender: str = Field(validation_alias="EMAIL_SENDER")
+    email_sender: str | None = Field(default=None, validation_alias="EMAIL_SENDER")
     email_cc: str = Field(default="", validation_alias="EMAIL_CC")
-    smtp_host: str = Field(validation_alias="SMTP_HOST")
-    smtp_port: int = Field(validation_alias="SMTP_PORT", ge=1, le=65535)
+    email_signature: str = Field(default="", validation_alias="EMAIL_SIGNATURE")
+    smtp_host: str | None = Field(default=None, validation_alias="SMTP_HOST")
+    smtp_port: int | None = Field(
+        default=None, validation_alias="SMTP_PORT", ge=1, le=65535
+    )
+
+    @field_validator("email_sender", "smtp_host", "smtp_port", mode="before")
+    @classmethod
+    def _empty_string_to_none(cls, value: Any) -> Any:
+        """Converte strings vazias do `.env` para None em campos opcionais quando SMTP está desativado."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _require_smtp_when_email_enabled(self) -> Self:
+        """Exige configurações de remetente e SMTP apenas quando o envio de e-mail está ativo."""
+        if not self.email_enabled:
+            return self
+        missing: list[str] = []
+        if not (self.email_sender and self.email_sender.strip()):
+            missing.append("EMAIL_SENDER")
+        if not (self.smtp_host and self.smtp_host.strip()):
+            missing.append("SMTP_HOST")
+        if self.smtp_port is None:
+            missing.append("SMTP_PORT")
+        if missing:
+            raise ValueError(
+                f"Variáveis obrigatórias com EMAIL_ENABLED=true ausentes: {', '.join(missing)}"
+            )
+        return self
 
 
 def _env_search_paths() -> list[Path]:
@@ -87,12 +125,15 @@ def _format_validation_error(exc: ValidationError, env_file: Path | None) -> str
     for err in exc.errors():
         loc = ".".join(str(part) for part in err.get("loc", ())) or "configuração"
         err_type = err.get("type", "")
+        msg = str(err.get("msg", "valor inválido"))
         if err_type == "missing":
             missing.append(loc)
         elif err_type == "extra_forbidden":
             extra.append(loc)
+        elif "ausentes:" in msg:
+            missing.append(msg.split("ausentes:", 1)[1].strip())
         else:
-            invalid.append(f"{loc} ({err.get('msg', 'valor inválido')})")
+            invalid.append(f"{loc} ({msg})")
 
     lines = ["Falha ao carregar a configuração da aplicação."]
     if env_file is None or not env_file.is_file():

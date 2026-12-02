@@ -1,10 +1,10 @@
-"""Testes unitários do fluxo simplificado do Bing."""
+"""Testes unitários do fluxo principal, configuração, relatórios e e-mail."""
 
 from pathlib import Path
 from unittest.mock import patch
 
-import polars as pl
 import pytest
+from openpyxl import Workbook, load_workbook
 
 from pesquisa_reputacional.app import (
     collect,
@@ -16,7 +16,7 @@ from pesquisa_reputacional.app import (
 from pesquisa_reputacional.config import Config, ConfigError, load_config
 from pesquisa_reputacional.email import send_report
 from pesquisa_reputacional.model import NewsRecord
-from pesquisa_reputacional.reports import save_product_results
+from pesquisa_reputacional.reports import REPORT_COLUMNS, save_product_results
 
 
 class FakeBing:
@@ -27,18 +27,41 @@ class FakeBing:
 
     def search(self, query: str) -> list[NewsRecord]:
         self.calls.append(query)
-        return [NewsRecord.model_validate({
-            "title": query,
-            "http_status": 200,
-            "status": "success",
-        })]
+        return [
+            NewsRecord.model_validate({
+                "title": query,
+                "http_status": 200,
+                "status": "success",
+            })
+        ]
+
+
+def _write_xlsx(path: Path, headers: list[str], rows: list[list[object]]) -> None:
+    wb = Workbook()
+    ws = wb.active
+    ws.append(headers)
+    for row in rows:
+        ws.append(row)
+    wb.save(path)
+
+
+def _read_xlsx(path: Path) -> tuple[list[str], list[list[object]]]:
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        rows = list(ws.iter_rows(values_only=True))
+        headers = [str(col) for col in rows[0]]
+        data = [list(r) for r in rows[1:]]
+        return headers, data
+    finally:
+        wb.close()
 
 
 def test_make_queries_uses_fixed_reputation_terms() -> None:
     queries = make_queries(["MARCA A"])
 
     assert len(queries) == 8
-    assert queries[0] == ('MARCA A', "acusada", '"MARCA A" "acusada"')
+    assert queries[0] == ("MARCA A", "acusada", '"MARCA A" "acusada"')
     assert queries[-1] == (
         "MARCA A",
         "Recuperação Judicial",
@@ -46,9 +69,9 @@ def test_make_queries_uses_fixed_reputation_terms() -> None:
     )
 
 
-def test_make_queries_normalizes_brand_spaces_and_punctuation() -> None:
-    assert make_queries(["  Marca,  Exemplo; S.A.  "])[0] == (
-        "  Marca,  Exemplo; S.A.  ",
+def test_make_queries_normalizes_brand_spaces_punctuation_and_quotes() -> None:
+    assert make_queries(['  Marca,  "Exemplo"; S.A.  '])[0] == (
+        '  Marca,  "Exemplo"; S.A.  ',
         "acusada",
         '"Marca Exemplo S.A." "acusada"',
     )
@@ -56,10 +79,14 @@ def test_make_queries_normalizes_brand_spaces_and_punctuation() -> None:
 
 def test_read_brand_products_splits_and_normalizes_values(tmp_path: Path) -> None:
     input_path = tmp_path / "marcas.xlsx"
-    pl.DataFrame({
-        "MARCA": [" Casas Bahia ", "Amazon.com.br"],
-        "PRODUTO": ["E2E, AFILIADOS", "afiliados"],
-    }).write_excel(input_path)
+    _write_xlsx(
+        input_path,
+        ["MARCA", "PRODUTO"],
+        [
+            [" Casas Bahia ", "E2E, AFILIADOS"],
+            ["Amazon.com.br", "afiliados"],
+        ],
+    )
 
     assert read_brand_products(input_path) == {
         "AMAZON.COM.BR": ["AFILIADOS"],
@@ -69,11 +96,11 @@ def test_read_brand_products_splits_and_normalizes_values(tmp_path: Path) -> Non
 
 def test_read_responsibles_reads_product_mapping(tmp_path: Path) -> None:
     input_path = tmp_path / "responsaveis.xlsx"
-    pl.DataFrame({
-        "PRODUTO": [" afiliados "],
-        "RESPONSAVEL": ["Ana Silva"],
-        "EMAIL": ["ana@example.com"],
-    }).write_excel(input_path)
+    _write_xlsx(
+        input_path,
+        ["PRODUTO", "RESPONSAVEL", "EMAIL"],
+        [[" afiliados ", "Ana Silva", "ana@example.com"]],
+    )
 
     assert read_responsibles(input_path) == {
         "AFILIADOS": ("Ana Silva", "ana@example.com")
@@ -82,11 +109,15 @@ def test_read_responsibles_reads_product_mapping(tmp_path: Path) -> None:
 
 def test_read_responsibles_skips_blank_cells(tmp_path: Path) -> None:
     input_path = tmp_path / "responsaveis.xlsx"
-    pl.DataFrame({
-        "PRODUTO": ["   ", "E2E", "AFILIADOS"],
-        "RESPONSAVEL": ["Ana", "   ", "Bruno"],
-        "EMAIL": ["ana@example.com", "e2e@example.com", "  "],
-    }).write_excel(input_path)
+    _write_xlsx(
+        input_path,
+        ["PRODUTO", "RESPONSAVEL", "EMAIL"],
+        [
+            ["   ", "Ana", "ana@example.com"],
+            ["E2E", "   ", "e2e@example.com"],
+            ["AFILIADOS", "Bruno", "  "],
+        ],
+    )
 
     assert read_responsibles(input_path) == {}
 
@@ -103,6 +134,7 @@ def test_collect_runs_queries_sequentially_and_adds_metadata() -> None:
         ("B", "bing", "fraude"),
     ]
     assert all(record.collected_at for record in records)
+    assert all(record.collected_at.endswith("-03:00") for record in records if record.collected_at)
 
 
 def test_collect_empty_queries_returns_empty_list() -> None:
@@ -112,7 +144,9 @@ def test_collect_empty_queries_returns_empty_list() -> None:
     assert client.calls == []
 
 
-def test_save_product_results_writes_expected_columns(tmp_path: Path) -> None:
+def test_save_product_results_writes_expected_columns_and_avoids_overwrite(
+    tmp_path: Path,
+) -> None:
     record = NewsRecord.model_validate({
         "source": "bing",
         "brand": "MARCA A",
@@ -121,23 +155,28 @@ def test_save_product_results_writes_expected_columns(tmp_path: Path) -> None:
         "query": '"MARCA A" "fraude"',
         "title": "Notícia",
         "status": "success",
+        "relevance": "alta",
+        "review_note": "Marca mencionada no título ou resumo",
     })
 
-    output = save_product_results([record], tmp_path, "AFILIADOS")
-    frame = pl.read_excel(output)
+    first = save_product_results([record], tmp_path, "AFILIADOS")
+    second = save_product_results([record], tmp_path, "AFILIADOS")
 
-    assert output.name.startswith("pesquisa_bing_AFILIADOS_")
-    assert frame.columns == [
-        "fonte", "marca", "produto", "sufixo", "consulta", "título", "resumo",
-        "origem", "data_publicação", "data_texto", "link", "data_coleta",
-        "status_http", "status", "erro",
-    ]
+    headers, rows = _read_xlsx(first)
+
+    assert first != second
+    assert first.exists() and second.exists()
+    assert first.name.startswith("pesquisa_bing_AFILIADOS_")
+    assert headers == list(REPORT_COLUMNS)
+    assert len(headers) == 17
+    assert len(rows) == 1
+    assert rows[0][15] == "alta"
 
 
 def _make_config(**overrides: object) -> Config:
     defaults: dict[str, object] = {
         "email_sender": "sender@example.com",
-        "email_cc": "belotto@bb.com.br",
+        "email_cc": "cc@example.com",
         "smtp_host": "smtp.example.com",
         "smtp_port": 2525,
     }
@@ -145,10 +184,10 @@ def _make_config(**overrides: object) -> Config:
     return Config(_env_file=None, **defaults)
 
 
-def test_send_report_uses_responsible_and_fixed_copy(tmp_path: Path) -> None:
+def test_send_report_uses_responsible_cc_and_signature(tmp_path: Path) -> None:
     report = tmp_path / "relatorio.xlsx"
     report.write_bytes(b"excel content")
-    config = _make_config()
+    config = _make_config(email_signature="Equipe Reputacional")
 
     with patch("pesquisa_reputacional.email.smtplib.SMTP") as smtp_class:
         send_report(report, "AFILIADOS", "Ana Silva", "ana@example.com", config)
@@ -156,18 +195,20 @@ def test_send_report_uses_responsible_and_fixed_copy(tmp_path: Path) -> None:
     smtp = smtp_class.return_value.__enter__.return_value
     message = smtp.send_message.call_args.args[0]
     assert message["To"] == "ana@example.com"
-    assert message["Cc"] == "belotto@bb.com.br"
+    assert message["Cc"] == "cc@example.com"
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert "Equipe Reputacional" in body
     assert smtp.send_message.call_args.kwargs["to_addrs"] == [
         "ana@example.com",
-        "belotto@bb.com.br",
+        "cc@example.com",
     ]
     assert [part.get_filename() for part in message.iter_attachments()] == ["relatorio.xlsx"]
 
 
-def test_send_report_omits_cc_when_empty(tmp_path: Path) -> None:
+def test_send_report_omits_cc_and_signature_when_empty(tmp_path: Path) -> None:
     report = tmp_path / "relatorio.xlsx"
     report.write_bytes(b"excel content")
-    config = _make_config(email_cc="")
+    config = _make_config(email_cc="", email_signature="")
 
     with patch("pesquisa_reputacional.email.smtplib.SMTP") as smtp_class:
         send_report(report, "AFILIADOS", "Ana Silva", "ana@example.com", config)
@@ -176,6 +217,8 @@ def test_send_report_omits_cc_when_empty(tmp_path: Path) -> None:
     message = smtp.send_message.call_args.args[0]
     assert message["To"] == "ana@example.com"
     assert message["Cc"] is None
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert body.rstrip().endswith("Atenciosamente,")
     assert smtp.send_message.call_args.kwargs["to_addrs"] == ["ana@example.com"]
 
 
@@ -230,10 +273,45 @@ def test_config_rejects_invalid_values(field: str, value: object) -> None:
         _make_config(**{field: value})
 
 
+def test_config_allows_zero_and_larger_delay_seconds() -> None:
+    assert _make_config(delay_seconds=0).delay_seconds == 0
+    assert _make_config(delay_seconds=3.0).delay_seconds == 3.0
+
+
+def test_load_config_allows_missing_smtp_when_email_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in (
+        "EMAIL_SENDER",
+        "EMAIL_CC",
+        "EMAIL_SIGNATURE",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "EMAIL_ENABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("EMAIL_ENABLED=false\n", encoding="utf-8")
+
+    cfg = load_config(env_file=env_file)
+
+    assert cfg.email_enabled is False
+    assert cfg.email_sender is None
+    assert cfg.smtp_host is None
+    assert cfg.smtp_port is None
+
+
 def test_load_config_reports_missing_env_file_and_vars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for var in ("EMAIL_SENDER", "EMAIL_CC", "SMTP_HOST", "SMTP_PORT", "EMAIL_ENABLED"):
+    for var in (
+        "EMAIL_SENDER",
+        "EMAIL_CC",
+        "EMAIL_SIGNATURE",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "EMAIL_ENABLED",
+    ):
         monkeypatch.delenv(var, raising=False)
     missing_env = tmp_path / ".env"
 
@@ -250,7 +328,14 @@ def test_load_config_reports_missing_env_file_and_vars(
 def test_load_config_reports_unknown_env_var(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for var in ("EMAIL_SENDER", "EMAIL_CC", "SMTP_HOST", "SMTP_PORT", "EMAIL_ENABLED"):
+    for var in (
+        "EMAIL_SENDER",
+        "EMAIL_CC",
+        "EMAIL_SIGNATURE",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "EMAIL_ENABLED",
+    ):
         monkeypatch.delenv(var, raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(

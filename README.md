@@ -1,6 +1,6 @@
 # Pesquisa Reputacional
 
-Aplicação Python que pesquisa marcas parceiras e termos relacionados à reputação exclusivamente no Bing News. Para cada produto, gera um relatório Excel e pode enviá-lo por e-mail ao responsável.
+Aplicação Python que pesquisa marcas parceiras e termos relacionados à reputação exclusivamente via feed RSS do Bing News. Para cada produto, avalia a relevância inicial dos resultados, gera um relatório Excel e pode enviá-lo por e-mail ao responsável.
 
 ## Estrutura
 
@@ -12,48 +12,51 @@ Aplicação Python que pesquisa marcas parceiras e termos relacionados à reputa
 │   └── responsaveis.xlsx
 ├── Resultados/
 ├── src/pesquisa_reputacional/
-│   ├── app.py       # Leitura, consultas, coleta e envio
-│   ├── config.py    # Configurações
+│   ├── app.py       # Leitura, consultas, coleta, avaliação e envio
+│   ├── config.py    # Configurações e validação do .env
 │   ├── email.py     # Envio SMTP
+│   ├── evaluator.py # Etapa modular de avaliação (Strategy)
 │   ├── model.py     # Modelo dos registros
-│   ├── reports.py   # Relatórios por produto
+│   ├── reports.py   # Relatórios Excel por produto (openpyxl)
 │   └── engines/
-│       └── bing.py  # Requisição e parsing do Bing News
+│       └── bing.py  # Requisição e parsing do feed RSS do Bing News
 ├── tests/
+├── .github/workflows/ci.yml
 ├── pyproject.toml
 └── README.md
 ```
 
 ## Requisitos e instalação
 
-- Python 3.11
+- Python 3.11 ou superior (`>=3.11`)
 - [uv](https://docs.astral.sh/uv/) (opcional)
-- Acesso ao Bing News e ao servidor SMTP configurado
+- Acesso ao Bing News e ao servidor SMTP configurado (quando o envio de e-mail estiver ativo)
 
-Na raiz do projeto, instale com `uv sync` ou com `python3.11 -m pip install --user .`.
+Na raiz do projeto, instale com `uv sync` ou com `python3 -m pip install --user .`.
 
 ## Execução
 
 A execução usa `parceiros/marcas.xlsx` como entrada e grava os relatórios em `Resultados/`:
 
 - Com uv: `uv run pesquisa-reputacional`
-- Com Python instalado: `python3.11 main.py`
+- Com Python instalado: `python3 main.py`
 
-Não existe seleção de mecanismo: o Bing é a única fonte. A coleta é sequencial, sem cache, mantendo retries, timeout e atraso entre requisições. O atraso é sorteado entre 0,5 e 1,5 segundo a cada execução.
+A coleta é sequencial via RSS (`format=rss`), reutilizando uma sessão HTTP persistente com retries, timeout e atraso entre requisições (sorteado entre 0,5 e 1,5 segundo por padrão).
 
 ## Configuração
 
 As configurações de e-mail devem ser carregadas de `.env` na raiz do projeto ou na pasta pai. Use `.env.example` como modelo. As variáveis disponíveis são:
 
-- `EMAIL_SENDER` (obrigatória)
-- `SMTP_HOST` (obrigatória)
-- `SMTP_PORT` (obrigatória)
-- `EMAIL_CC` (opcional; padrão vazio)
 - `EMAIL_ENABLED` (opcional; padrão `true` no código, mas vem como `false` no `.env.example` para evitar envios acidentais em execuções locais)
+- `EMAIL_SENDER` (obrigatória apenas quando `EMAIL_ENABLED=true`)
+- `SMTP_HOST` (obrigatória apenas quando `EMAIL_ENABLED=true`)
+- `SMTP_PORT` (obrigatória apenas quando `EMAIL_ENABLED=true`)
+- `EMAIL_CC` (opcional; padrão vazio)
+- `EMAIL_SIGNATURE` (opcional; padrão vazio, usada ao final do corpo do e-mail)
 
-Sem as variáveis obrigatórias, a aplicação não inicia; isso evita enviar dados para um servidor incorreto por configuração implícita. Quando `EMAIL_ENABLED=false`, a execução gera alertas (`WARNING`) no log informando que o envio de e-mail está desativado e que os relatórios serão apenas salvos localmente.
+Quando `EMAIL_ENABLED=false`, não é necessário configurar servidor SMTP: a execução gera alertas (`WARNING`) no log informando que o envio está desativado e salva todos os relatórios localmente. Quando `EMAIL_ENABLED=true`, os relatórios são todos salvos antes do início dos envios; falhas pontuais de SMTP são registradas no log sem interromper os demais produtos e resumidas ao final.
 
-As demais configurações ficam em `src/pesquisa_reputacional/config.py`, incluindo caminhos, limite de resultados, período, timeout, retries, atraso e `email_enabled`.
+As demais configurações ficam em `src/pesquisa_reputacional/config.py`, incluindo caminhos, limite de resultados, período, timeout, retries e atraso.
 
 Para executar sem enviar e-mail em um uso programático, passe `Config(email_enabled=False)` ao chamar `main`.
 
@@ -74,18 +77,33 @@ Cada marca é combinada com estes termos fixos:
 
 `parceiros/responsaveis.xlsx` deve conter `PRODUTO`, `RESPONSAVEL` e `EMAIL`. A execução valida todos os produtos antes de pesquisar e falha se algum não tiver responsável cadastrado.
 
+## Avaliação modular (Strategy)
+
+Antes da geração das planilhas, os registros passam por uma etapa de avaliação definida pelo protocolo `RecordEvaluator` em `src/pesquisa_reputacional/evaluator.py`. A estratégia padrão (`BrandMentionEvaluator`) verifica se a marca aparece no título ou no resumo sem descartar nenhum registro:
+
+- `relevância = "alta"` quando a marca é encontrada no título ou resumo;
+- `relevância = "revisar"` quando não é encontrada (ex.: resultados tangenciais), mantendo o registro para auditoria e ordenando os mais relevantes no topo.
+
+Essa arquitetura permite plugar futuramente um avaliador baseado em IA passando uma implementação customizada para `main(evaluator=...)` sem alterar o restante do fluxo.
+
 ## Saída
 
-É gerado um arquivo Excel por produto em `Resultados/`, com nomes como `pesquisa_bing_AFILIADOS_20261019_120000.xlsx`. O mesmo arquivo é anexado ao e-mail do responsável quando `email_enabled` está habilitado.
+É gerado um arquivo Excel por produto em `Resultados/`, com nomes como `pesquisa_bing_AFILIADOS_20261019_120000.xlsx` (evitando sobrescritas no mesmo segundo). O mesmo arquivo é anexado ao e-mail do responsável quando `email_enabled` está habilitado.
 
-Durante a execução, os logs (em português) registram cada relatório salvo, a confirmação de envio por e-mail (ou alertas `WARNING` quando `EMAIL_ENABLED=false`, além de erros `ERROR` em falhas SMTP) e um resumo final com o total de consultas, registros, relatórios salvos e e-mails enviados.
+O relatório preserva as colunas `fonte`, `marca`, `produto`, `sufixo`, `consulta`, `título`, `resumo`, `origem`, `data_publicação`, `data_texto`, `link`, `data_coleta`, `status_http`, `status`, `erro`, `relevância` e `observação`. Consultas sem resultado, bloqueios e falhas permanecem registrados para auditoria.
 
-O relatório preserva as colunas `fonte`, `marca`, `produto`, `sufixo`, `consulta`, `título`, `resumo`, `origem`, `data_publicação`, `data_texto`, `link`, `data_coleta`, `status_http`, `status` e `erro`. Consultas sem resultado e falhas do Bing permanecem registradas para auditoria.
+Todas as referências de data e hora geradas pela aplicação (`data_publicação` convertida do RSS, `data_coleta` e o timestamp no nome do arquivo Excel) são padronizadas no fuso horário de Brasília (`America/Sao_Paulo`, com `tzdata` instalado automaticamente no Windows).
 
-## Testes
+## Testes e CI
 
-Os testes não acessam o Bing nem o SMTP real. Execute a suíte com `uv run pytest -q`.
+Os testes unitários e integrados não acessam o Bing nem o SMTP real. Execute a suíte com:
+
+```bash
+uv run pytest -v
+```
+
+O repositório inclui o workflow `.github/workflows/ci.yml` para executar automaticamente a suíte em `push` e `pull_request` nas versões Python 3.11 e 3.12.
 
 ## Observações
 
-As páginas HTML do Bing News não são uma API pública estável. Alterações de layout, CAPTCHA, limitação de requisições e políticas de rede podem afetar os resultados. O parser ignora links internos de busca e prioriza o link externo da notícia quando disponível.
+O feed RSS do Bing News não é uma API pública comercial garantida e traz aviso de uso pessoal/não comercial em seu cabeçalho XML. Alterações de layout, CAPTCHA, limitação de requisições e políticas de rede podem afetar os resultados; respostas HTML ou de desafio retornadas com HTTP 200 são registradas como `status="blocked"`.
