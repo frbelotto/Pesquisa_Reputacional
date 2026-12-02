@@ -6,16 +6,14 @@ readme = "README.md"
 authors = [
     { name = "F3164582 Fabio Radicchi Belotto", email = "belotto@bb.com.br" }
 ]
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.11"
 dependencies = [
-    "beautifulsoup4>=4.15.0",
-    "fastexcel>=0.16.0",
     "httpx2>=2.12.0",
-    "polars>=1.35.0",
+    "openpyxl>=3.1.0",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
     "tqdm>=4.67.0",
-    "xlsxwriter>=3.2.9",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.scripts]

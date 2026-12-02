@@ -25,3 +25,5 @@ class NewsRecord(BaseModel):
     http_status: int | None = Field(default=None, alias="status_http")
     status: str | None = None
     error: str | None = Field(default=None, alias="erro")
+    relevance: str | None = Field(default=None, alias="relevância")
+    review_note: str | None = Field(default=None, alias="observação")

@@ -1,4 +1,4 @@
-"""Testes unitários do cliente Bing News."""
+"""Testes unitários do cliente e parser RSS do Bing News."""
 
 from datetime import datetime
 from typing import Any
@@ -7,54 +7,70 @@ from urllib.parse import parse_qs, urlparse
 import httpx2 as httpx
 import pytest
 
-from pesquisa_reputacional.engines.bing import BingNewsClient, parse_articles, parse_date
+from pesquisa_reputacional.engines.bing import (
+    BingNewsClient,
+    parse_pub_date,
+    parse_rss_articles,
+)
 
 
-BING_HTML = """
-<div class="news-card">
-  <a class="title" href="https://example.com/news">Notícia de teste</a>
-  <div class="snippet">Resumo da notícia</div>
-  <div class="source">Fonte de teste</div>
-  <span class="time">21d</span>
-</div>
-"""
+def _rss_feed(items_xml: str, namespace: str = "https://www.bing.com/news/search?q=teste") -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<rss version="2.0" xmlns:News="{namespace}">'
+        "<channel>"
+        "<title>Bing News</title>"
+        f"{items_xml}"
+        "</channel>"
+        "</rss>"
+    )
+
+
+BING_RSS = _rss_feed(
+    """
+    <item>
+      <title>Notícia de teste</title>
+      <link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3a%2f%2fexample.com%2fnews&amp;mkt=pt-br</link>
+      <description>Resumo da notícia</description>
+      <pubDate>Tue, 01 Dec 2026 14:30:00 GMT</pubDate>
+      <News:Source>Fonte de teste</News:Source>
+    </item>
+    """
+)
 
 
 class MockHttpClient:
-    """Gerenciador de contexto que simula requisições HTTP diretas."""
+    """Simula uma sessão httpx.Client para testes determinísticos."""
 
     instances: list["MockHttpClient"] = []
     requested_urls: list[str] = []
-    response: httpx.Response | None = None
-    error: Exception | None = None
+    responses: list[httpx.Response | Exception] = []
 
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
+        self.closed = False
         type(self).instances.append(self)
 
-    def __enter__(self) -> "MockHttpClient":
-        return self
-
-    def __exit__(self, *_args: Any) -> None:
-        return None
+    def close(self) -> None:
+        self.closed = True
 
     def get(self, url: str, **_kwargs: Any) -> httpx.Response:
         type(self).requested_urls.append(url)
-        if self.error is not None:
-            request = httpx.Request("GET", url)
-            raise httpx.ConnectError(str(self.error), request=request)
-        if self.response is None:
+        if not type(self).responses:
             raise AssertionError("Mock response was not configured")
-        return self.response
+        next_item = type(self).responses.pop(0)
+        if isinstance(next_item, Exception):
+            request = httpx.Request("GET", url)
+            raise httpx.ConnectError(str(next_item), request=request)
+        return next_item
 
 
 @pytest.fixture(autouse=True)
 def reset_http_mock() -> None:
-    """Reinicia o estado do mock HTTP do Bing entre os testes."""
+    """Reinicia o estado do mock HTTP entre os testes."""
     MockHttpClient.instances = []
     MockHttpClient.requested_urls = []
-    MockHttpClient.response = None
-    MockHttpClient.error = None
+    MockHttpClient.responses = []
 
 
 def make_bing_client(retries: int = 0, days: int = 60, limit: int = 1) -> BingNewsClient:
@@ -68,145 +84,57 @@ def make_bing_client(retries: int = 0, days: int = 60, limit: int = 1) -> BingNe
     )
 
 
-class TestBingEngine:
-    """Testes do BingNewsClient e do parser específico do Bing."""
+class TestBingRssEngine:
+    """Testes do BingNewsClient e do parser RSS."""
 
-    def test_search_uses_mocked_connection(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Uma resposta simulada bem-sucedida vira um artigo normalizado."""
-        MockHttpClient.response = httpx.Response(200, text=BING_HTML)
+    def test_search_parses_rss_and_unwraps_bing_redirect_url(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        MockHttpClient.responses = [httpx.Response(200, text=BING_RSS)]
         monkeypatch.setattr(httpx, "Client", MockHttpClient)
 
-        result = make_bing_client().search('"Marca" "fraude"')
+        with make_bing_client() as client:
+            result = client.search('"Marca" "fraude"')
 
+        assert len(result) == 1
         assert result[0].status == "success"
         assert result[0].title == "Notícia de teste"
+        assert result[0].summary == "Resumo da notícia"
+        assert result[0].origin == "Fonte de teste"
+        assert result[0].publication_date == "2026-12-01"
         assert result[0].link == "https://example.com/news"
-        assert len(MockHttpClient.instances) == 1
         assert MockHttpClient.instances[0].kwargs.get("trust_env") is False
+        assert MockHttpClient.instances[0].closed is True
 
-    def test_connection_error_returns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Um erro de conexão do Bing retorna um registro de erro auditável."""
-        MockHttpClient.error = ConnectionError("network unavailable")
+    def test_client_reuses_http_session_across_multiple_searches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        MockHttpClient.responses = [
+            httpx.Response(200, text=BING_RSS),
+            httpx.Response(200, text=BING_RSS),
+        ]
         monkeypatch.setattr(httpx, "Client", MockHttpClient)
 
-        result = make_bing_client().search('"Marca" "fraude"')
+        with make_bing_client() as client:
+            client.search('"A" "fraude"')
+            client.search('"B" "fraude"')
 
-        assert result[0].status == "error"
-        assert result[0].http_status is None
-        assert "network unavailable" in str(result[0].error)
         assert len(MockHttpClient.instances) == 1
+        assert len(MockHttpClient.requested_urls) == 2
+        assert MockHttpClient.instances[0].closed is True
 
-    def test_parser_deduplicates_urls(self) -> None:
-        """O parser do Bing retorna apenas um registro para links duplicados."""
-        duplicated_html = BING_HTML + BING_HTML
-
-        result = parse_articles(duplicated_html, 10, datetime(2026, 9, 10))
-
-        assert len(result) == 1
-        assert result[0].publication_date == "2026-08-20"
-
-    def test_parser_prefers_article_url_over_bing_search_url(self) -> None:
-        """O parser ignora links de busca do Bing dentro de um card de notícia."""
-        html = """
-        <div class="news-card">
-            <a class="title" href="https://www.bing.com/news/search?q=site%3Aexample.com">
-                Notícia de teste
-            </a>
-            <a href="https://example.com/article">Notícia de teste</a>
-            <span class="time">hoje</span>
-        </div>
-        """
-
-        result = parse_articles(html, 10, datetime(2026, 9, 10))
-
-        assert result[0].link == "https://example.com/article"
-
-    def test_parser_prioritizes_title_link_and_avoids_nested_card_duplication(self) -> None:
-        """Prioriza o link de a.title e não duplica o card por causa do a.title interno."""
-        html = """
-        <div class="news-card">
-            <a href="https://publisher.example.com">Veículo</a>
-            <a class="title" href="https://example.com/article-title">Notícia principal</a>
-            <div class="snippet">Resumo completo</div>
-            <div class="source">InfoMoney</div>
-            <span class="time">2d</span>
-        </div>
-        """
-
-        result = parse_articles(html, 10, datetime(2026, 9, 10))
-
-        assert len(result) == 1
-        assert result[0].title == "Notícia principal"
-        assert result[0].link == "https://example.com/article-title"
-        assert result[0].summary == "Resumo completo"
-        assert result[0].origin == "InfoMoney"
-
-    def test_parser_ignores_nested_news_card_inside_article(self) -> None:
-        """Não processa div.news-card aninhado dentro de article como segundo card."""
-        html = """
-        <article>
-            <div class="news-card">
-                <a class="title" href="https://example.com/article">Notícia única</a>
-                <div class="snippet">Resumo</div>
-            </div>
-        </article>
-        """
-
-        result = parse_articles(html, 10, datetime(2026, 9, 10))
-
-        assert len(result) == 1
-        assert result[0].link == "https://example.com/article"
-
-    def test_parser_returns_no_articles_for_empty_html(self) -> None:
-        """O parser do Bing não retorna artigos para HTML vazio."""
-        result = parse_articles("", 10, datetime(2026, 9, 10))
-
-        assert result == []
-
-    def test_parser_extracts_relative_date_from_origin(self) -> None:
-        """Alguns layouts do Bing acrescentam a idade relativa ao nome do veículo."""
-        html = """
-        <div class="news-card">
-          <a class="title" href="https://example.com/article">Notícia</a>
-          <div class="source">InfoMoney 14a</div>
-        </div>
-        """
-
-        result = parse_articles(html, 10, datetime(2026, 9, 10))
-
-        assert result[0].origin == "InfoMoney"
-        assert result[0].publication_text == "14a"
-        assert result[0].publication_date == "2012-09-13"
-
-    @pytest.mark.parametrize(
-        ("value", "expected"),
-        [
-            ("1mês(es)", "2026-08-11"),
-            ("3dia(s)", "2026-09-07"),
-            ("2 horas", "2026-09-09"),
-            ("90 min", "2026-09-09"),
-        ],
-    )
-    def test_parse_date_accepts_bing_relative_suffixes(
-        self, value: str, expected: str
+    def test_search_sends_format_rss_and_interval_code(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        reference = datetime(2026, 9, 10, 1, 0)
-        assert parse_date(value, reference) == expected
+        MockHttpClient.responses = [httpx.Response(200, text=BING_RSS)]
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
 
-    @pytest.mark.parametrize(
-        ("value", "expected"),
-        [
-            ("hoje", "2026-09-10"),
-            ("ontem", "2026-09-09"),
-            ("3 dias", "2026-09-07"),
-            ("Wed, 09 Sep 2026 10:00:00 GMT", "2026-09-09"),
-            ("data desconhecida", None),
-            (None, None),
-        ],
-    )
-    def test_parse_date(self, value: str | None, expected: str | None) -> None:
-        """O texto de data do Bing é normalizado para o relatório."""
-        assert parse_date(value, datetime(2026, 9, 10)) == expected
+        with make_bing_client(days=7) as client:
+            client.search('"Marca" "fraude"')
+
+        query_params = parse_qs(urlparse(MockHttpClient.requested_urls[0]).query)
+        assert query_params["format"] == ["rss"]
+        assert query_params["qft"] == ['interval="8"']
 
     @pytest.mark.parametrize(
         ("days", "expected_qft"),
@@ -223,87 +151,181 @@ class TestBingEngine:
         days: int,
         expected_qft: str | None,
     ) -> None:
-        """Mapeia days para os códigos de intervalo válidos do Bing News."""
-        MockHttpClient.response = httpx.Response(200, text=BING_HTML)
+        MockHttpClient.responses = [httpx.Response(200, text=BING_RSS)]
         monkeypatch.setattr(httpx, "Client", MockHttpClient)
 
-        make_bing_client(days=days).search('"Marca" "fraude"')
+        with make_bing_client(days=days) as client:
+            client.search('"Marca" "fraude"')
 
         query_params = parse_qs(urlparse(MockHttpClient.requested_urls[0]).query)
-        qft = query_params.get("qft", [None])[0]
-        assert qft == expected_qft
+        assert query_params.get("qft", [None])[0] == expected_qft
 
-    def test_search_filters_articles_older_than_days_before_limit(
+    def test_parser_handles_dynamic_news_namespace_and_direct_links(self) -> None:
+        xml_text = _rss_feed(
+            """
+            <item>
+              <title>Matéria direta</title>
+              <link>https://veiculo.example.com/materia</link>
+              <description>Texto</description>
+              <pubDate>Wed, 09 Sep 2026 10:00:00 GMT</pubDate>
+              <News:Source>Valor Econômico</News:Source>
+            </item>
+            """,
+            namespace="https://www.bing.com/news/search?q=outra-consulta&amp;cc=BR",
+        )
+
+        articles = parse_rss_articles(xml_text, limit=10, reference=datetime(2026, 9, 10))
+
+        assert len(articles) == 1
+        assert articles[0].origin == "Valor Econômico"
+        assert articles[0].link == "https://veiculo.example.com/materia"
+        assert articles[0].publication_date == "2026-09-09"
+
+    def test_parser_deduplicates_unwrapped_urls(self) -> None:
+        duplicated = _rss_feed(
+            """
+            <item>
+              <title>Notícia 1</title>
+              <link>http://www.bing.com/news/apiclick.aspx?tid=1&amp;url=https%3a%2f%2fexample.com%2fsame</link>
+              <pubDate>Wed, 09 Sep 2026 10:00:00 GMT</pubDate>
+            </item>
+            <item>
+              <title>Notícia 1 duplicada</title>
+              <link>http://www.bing.com/news/apiclick.aspx?tid=2&amp;url=https%3a%2f%2fexample.com%2fsame</link>
+              <pubDate>Wed, 09 Sep 2026 10:00:00 GMT</pubDate>
+            </item>
+            """
+        )
+
+        articles = parse_rss_articles(duplicated, limit=10, reference=datetime(2026, 9, 10))
+        assert len(articles) == 1
+
+    def test_parser_filters_articles_older_than_days_before_limit(self) -> None:
+        xml_text = _rss_feed(
+            """
+            <item>
+              <title>Notícia antiga</title>
+              <link>https://example.com/old</link>
+              <pubDate>Mon, 01 Jun 2026 10:00:00 GMT</pubDate>
+            </item>
+            <item>
+              <title>Notícia recente</title>
+              <link>https://example.com/recent</link>
+              <pubDate>Mon, 07 Sep 2026 10:00:00 GMT</pubDate>
+            </item>
+            """
+        )
+
+        articles = parse_rss_articles(
+            xml_text, limit=1, reference=datetime(2026, 9, 10), max_age_days=30
+        )
+
+        assert len(articles) == 1
+        assert articles[0].link == "https://example.com/recent"
+
+    def test_search_returns_no_results_when_rss_channel_has_no_items(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Descarta artigos mais antigos que days antes de aplicar o limite."""
-        html = """
-        <div class="news-card">
-          <a class="title" href="https://example.com/old">Notícia antiga</a>
-          <span class="time">14a</span>
-        </div>
-        <div class="news-card">
-          <a class="title" href="https://example.com/recent">Notícia recente</a>
-          <span class="time">5d</span>
-        </div>
-        """
-        MockHttpClient.response = httpx.Response(200, text=html)
+        MockHttpClient.responses = [httpx.Response(200, text=_rss_feed(""))]
         monkeypatch.setattr(httpx, "Client", MockHttpClient)
 
-        result = make_bing_client(days=30, limit=1).search('"Marca" "fraude"')
-
-        assert len(result) == 1
-        assert result[0].status == "success"
-        assert result[0].link == "https://example.com/recent"
-
-    def test_search_returns_no_results_when_all_articles_are_too_old(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Retorna no_results quando todos os artigos excedem a janela de days."""
-        html = """
-        <div class="news-card">
-          <a class="title" href="https://example.com/old">Notícia antiga</a>
-          <span class="time">60d</span>
-        </div>
-        """
-        MockHttpClient.response = httpx.Response(200, text=html)
-        monkeypatch.setattr(httpx, "Client", MockHttpClient)
-
-        result = make_bing_client(days=30, limit=10).search('"Marca" "fraude"')
+        with make_bing_client() as client:
+            result = client.search('"Marca" "fraude"')
 
         assert len(result) == 1
         assert result[0].status == "no_results"
+        assert result[0].http_status == 200
+
+    def test_search_detects_html_captcha_page_as_blocked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        html_block = "<html><body><h1>Verify you are human - CAPTCHA</h1></body></html>"
+        MockHttpClient.responses = [
+            httpx.Response(
+                200,
+                text=html_block,
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        ]
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        with make_bing_client() as client:
+            result = client.search('"Marca" "fraude"')
+
+        assert len(result) == 1
+        assert result[0].status == "blocked"
+        assert result[0].http_status == 200
+
+    def test_search_returns_error_on_malformed_xml(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        MockHttpClient.responses = [
+            httpx.Response(
+                200,
+                text="<rss><channel><item><title>quebrado",
+                headers={"content-type": "application/xml"},
+            )
+        ]
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        with make_bing_client() as client:
+            result = client.search('"Marca" "fraude"')
+
+        assert len(result) == 1
+        assert result[0].status == "error"
+        assert "Feed RSS inválido" in (result[0].error or "")
+
+    @pytest.mark.parametrize("status_code", [401, 403, 429])
+    def test_search_marks_http_blocks_as_blocked(
+        self, monkeypatch: pytest.MonkeyPatch, status_code: int
+    ) -> None:
+        MockHttpClient.responses = [httpx.Response(status_code, text="blocked")]
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        with make_bing_client() as client:
+            result = client.search('"Marca" "fraude"')
+
+        assert result[0].status == "blocked"
+        assert result[0].http_status == status_code
+
+    def test_search_retries_on_5xx_and_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("pesquisa_reputacional.engines.bing.time.sleep", lambda _s: None)
+        MockHttpClient.responses = [
+            httpx.Response(503, text="Service Unavailable"),
+            httpx.Response(200, text=BING_RSS),
+        ]
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        with make_bing_client(retries=1) as client:
+            result = client.search('"Marca" "fraude"')
+
+        assert len(MockHttpClient.requested_urls) == 2
+        assert result[0].status == "success"
+
+    def test_connection_error_returns_audit_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        MockHttpClient.responses = [ConnectionError("network unavailable")]
+        monkeypatch.setattr(httpx, "Client", MockHttpClient)
+
+        with make_bing_client() as client:
+            result = client.search('"Marca" "fraude"')
+
+        assert result[0].status == "error"
+        assert result[0].http_status is None
+        assert "network unavailable" in (result[0].error or "")
 
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
-            ("2 meses", "2026-07-12"),
-            ("3 meses", "2026-06-12"),
-            ("2 semana(s)", "2026-08-27"),
-            ("1 hora(s)", "2026-09-10"),
-            ("15/08/2026", "2026-08-15"),
-            ("2026-08-15", "2026-08-15"),
-            ("15 de ago. de 2026", "2026-08-15"),
-            ("9 de setembro de 2026", "2026-09-09"),
+            ("Wed, 09 Sep 2026 10:00:00 GMT", "2026-09-09"),
+            ("Tue, 01 Dec 2026 01:30:00 GMT", "2026-11-30"),
+            ("data desconhecida", None),
+            ("", None),
+            (None, None),
         ],
     )
-    def test_parse_date_accepts_plural_months_and_pt_br_absolute_dates(
-        self, value: str, expected: str
-    ) -> None:
-        """Suporta meses no plural, abreviações com (s) e datas absolutas em PT-BR."""
-        reference = datetime(2026, 9, 10, 12, 0)
-        assert parse_date(value, reference) == expected
-
-    def test_parser_extracts_date_from_second_span_in_source(self) -> None:
-        """Ignora o span com o nome do veículo e extrai a data do span seguinte."""
-        html = """
-        <div class="news-card">
-          <a class="title" href="https://example.com/article">Notícia</a>
-          <div class="source"><span>InfoMoney</span><span>3 dias</span></div>
-        </div>
-        """
-
-        result = parse_articles(html, 10, datetime(2026, 9, 10))
-
-        assert result[0].publication_text == "3 dias"
-        assert result[0].publication_date == "2026-09-07"
+    def test_parse_pub_date(self, value: str | None, expected: str | None) -> None:
+        assert parse_pub_date(value) == expected
